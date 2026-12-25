@@ -206,36 +206,37 @@ function getResponsiveSlots() {
   const w = window.innerWidth, h = window.innerHeight;
   if (w <= 860 && h > w) {
     return {
-      citySingle: { x: 50, y: 58, scale: 0.88, z: 14, flip: false },
+      citySingle: { x: 50, y: 64, scale: 0.84, z: 14, flip: false },
       cityDual: [
-        { x: 40, y: 58, scale: 0.80, z: 14, flip: false },
-        { x: 60, y: 58, scale: 0.80, z: 14, flip: true  }
+        { x: 32, y: 66, scale: 0.72, z: 14, flip: false },
+        { x: 68, y: 68, scale: 0.72, z: 14, flip: true  }
       ],
       outer: [
-        { x: 16, y: 55, scale: 0.70, z: 12, flip: false },
-        { x: 27, y: 41, scale: 0.62, z: 8,  flip: false },
-        { x: 50, y: 35, scale: 0.60, z: 6,  flip: false },
-        { x: 73, y: 41, scale: 0.62, z: 8,  flip: true  },
-        { x: 84, y: 55, scale: 0.70, z: 12, flip: true  }
+        { x: 16, y: 49, scale: 0.64, z: 12, flip: false },
+        { x: 26, y: 34, scale: 0.58, z: 8,  flip: false },
+        { x: 50, y: 29, scale: 0.56, z: 6,  flip: false },
+        { x: 74, y: 34, scale: 0.58, z: 8,  flip: true  },
+        { x: 84, y: 49, scale: 0.64, z: 12, flip: true  }
       ],
-      baseH: Math.min(136, Math.max(94, h * 0.152))
+      baseH: Math.min(132, Math.max(92, h * 0.148))
     };
   }
   if (h <= 540 && w > h) {
+    // Full-width landscape mobile arena (Roster & Log collapse into floating drawers!)
     return {
-      citySingle: { x: 50, y: 58, scale: 0.82, z: 14, flip: false },
+      citySingle: { x: 50, y: 56, scale: 0.86, z: 14, flip: false },
       cityDual: [
-        { x: 43, y: 58, scale: 0.76, z: 14, flip: false },
-        { x: 57, y: 58, scale: 0.76, z: 14, flip: true  }
+        { x: 40, y: 56, scale: 0.78, z: 14, flip: false },
+        { x: 60, y: 56, scale: 0.78, z: 14, flip: true  }
       ],
       outer: [
-        { x: 26, y: 57, scale: 0.66, z: 12, flip: false },
-        { x: 34, y: 42, scale: 0.58, z: 8,  flip: false },
-        { x: 50, y: 35, scale: 0.56, z: 6,  flip: false },
-        { x: 66, y: 42, scale: 0.58, z: 8,  flip: true  },
-        { x: 74, y: 57, scale: 0.66, z: 12, flip: true  }
+        { x: 14, y: 55, scale: 0.70, z: 12, flip: false },
+        { x: 26, y: 39, scale: 0.62, z: 8,  flip: false },
+        { x: 50, y: 32, scale: 0.58, z: 6,  flip: false },
+        { x: 74, y: 39, scale: 0.62, z: 8,  flip: true  },
+        { x: 86, y: 55, scale: 0.70, z: 12, flip: true  }
       ],
-      baseH: Math.min(108, Math.max(74, h * 0.225))
+      baseH: Math.min(116, Math.max(78, h * 0.24))
     };
   }
 
@@ -406,6 +407,21 @@ function createAllStandees() {
 
 // ==================== SYNC STATE, DUAL CITY, HYBRID EVO & DIRECTIONAL WALK ====================
 function pickSymmetricOuterSlots(outerSlots, outerCount) {
+  if (outerCount >= 6) {
+    // 6-slot balanced horseshoe arch when City Center is temporarily empty in a 6-player match
+    const left = outerSlots[0];
+    const midL = outerSlots[1];
+    const midR = outerSlots[3];
+    const right = outerSlots[4];
+    return [
+      { ...left },
+      { ...midL, x: (left.x + midL.x) * 0.5 + 2, y: midL.y + 3 },
+      { x: 43, y: outerSlots[2].y, scale: outerSlots[2].scale, z: outerSlots[2].z, flip: false },
+      { x: 57, y: outerSlots[2].y, scale: outerSlots[2].scale, z: outerSlots[2].z, flip: true },
+      { ...midR, x: (right.x + midR.x) * 0.5 - 2, y: midR.y + 3 },
+      { ...right }
+    ];
+  }
   const patterns = {
     1: [2],
     2: [0, 4],
@@ -554,7 +570,7 @@ function updateCameraTransform() {
   const game = bridge.getGame();
   if (cameraMode === 'player' && game) {
     const act = game.players[game.activeIdx];
-    const el = standeeEls[act.id];
+    const el = act ? standeeEls[act.id] : null;
     if (el) {
       const sx = Number(el.dataset.slotX || 50);
       const sy = Number(el.dataset.slotY || 56);
@@ -611,14 +627,19 @@ function triggerScreenShake() {
   setTimeout(() => stageWorld.classList.remove('shake'), 400);
 }
 
+let evoBannerTimer = null;
 function showEvoBanner(text) {
   const el = document.getElementById('evo-banner');
   if (!el) return;
+  if (evoBannerTimer) { clearTimeout(evoBannerTimer); evoBannerTimer = null; }
   el.textContent = text;
   el.classList.add('hidden');
   void el.offsetWidth;
   el.classList.remove('hidden');
-  setTimeout(() => el.classList.add('hidden'), 1950);
+  evoBannerTimer = setTimeout(() => {
+    el.classList.add('hidden');
+    evoBannerTimer = null;
+  }, 1950);
 }
 
 function spawnWorldPopup(playerId, text, style = 'dmg') {

@@ -16,6 +16,9 @@ let cityControlAutoTimer = null;
 let pendingUseBagIdx = null;
 let fateSelDie = 0;
 let fateSelFace = 'claw';
+let mobileDockCollapsed = false;
+let lastSeenLogSeq = 0;
+let lastDockPhaseKey = '';
 
 // Register Bridges to 2.5D Arena & 3D Dice
 registerWorldBridge({
@@ -26,7 +29,7 @@ registerWorldBridge({
 
 registerDiceBridge({
   getGame: () => game,
-  canControl: () => canMyDeviceControlActive() && !game?.awaitingFateChoice,
+  canControl: () => canMyDeviceControlActive() && !game?.awaitingFateChoice && (game?.rollsUsed ?? 0) < (game?.maxRolls ?? 3),
   onToggleLock: (idx) => dispatchAction('TOGGLE_LOCK', { idx })
 });
 
@@ -287,6 +290,7 @@ function initAuthoritativeGame(playerInputs) {
       brutalCharged: false,
       vampUsedThisTurn: false,
       playedThisRound: false,
+      eliminatedTurn: 0,
       alive: true
     };
   });
@@ -335,7 +339,7 @@ function initAuthoritativeGame(playerInputs) {
     arenaCaption: secondCityPlayer
       ? `🏙️ ${players[firstIdx].emoji} ${players[firstIdx].name} & ${secondCityPlayer.emoji} ${secondCityPlayer.name} hold Dual Tokyo City!`
       : `🏙️ ${players[firstIdx].emoji} ${players[firstIdx].name} starts in Tokyo City Center!`,
-    logs: [], winner: null, winReason: ''
+    logs: [], logSeq: 0, winner: null, isDraw: false, coWinnerIds: [], winReason: '', turnCounter: 1
   };
 
   pushLog(`🎮 Battle for Tokyo (v3) begins! ${players.length} monsters (${players.length >= 5 ? 'Dual City: 2 Slots' : 'Single City: 1 Slot'})`, 'turn');
@@ -461,6 +465,7 @@ function canMyDeviceDraftEvo() {
 
 function pushLog(html, category = '') {
   game.logs.unshift({ html, category });
+  game.logSeq = (game.logSeq || 0) + 1;
   if (game.logs.length > 75) game.logs.pop();
 }
 
@@ -475,20 +480,27 @@ function healPlayer(p, amount, fx, sourceLabel = '') {
   return gained;
 }
 
+function normalizeCitySlots() {
+  const remaining = getCityOccupants();
+  if (remaining.length === 1 && remaining[0].citySlot !== 1) {
+    remaining[0].citySlot = 1;
+    pushLog(`🏙️ ${remaining[0].emoji} <strong>${escapeHtml(remaining[0].name)}</strong> shifts into Tokyo City (Slot 1)!`, 'city');
+  }
+}
+
 function enforceCityCapacity(fx) {
   if (maxCitySlots() === 1) {
-    const slot2 = game.players.find(p => p.alive && p.inCity && p.citySlot === 2);
-    if (slot2) {
+    const occs = getCityOccupants();
+    if (occs.length > 1) {
+      const slot2 = occs.find(p => p.citySlot === 2) || occs[occs.length - 1];
       slot2.inCity = false;
       slot2.citySlot = 0;
       slot2.isSetupCityOccupant = false;
       pushLog(`🏙️ ≤4 monsters left — Tokyo Bay (Slot 2) closes! ${slot2.emoji} <strong>${escapeHtml(slot2.name)}</strong> returns to Outer Ring.`, 'city');
       if (fx) fx.push({ kind: 'popup', playerId: slot2.id, text: 'Bay Closed → Outer', style: 'block' });
     }
-    // If slot 1 is empty while another occupant exists, normalize to slot 1
-    const occs = getCityOccupants();
-    if (occs.length === 1) occs[0].citySlot = 1;
   }
+  normalizeCitySlots();
 }
 
 function enterCity(p, fx, isSetup = false) {
@@ -556,22 +568,21 @@ function handleMonsterZeroHp(target, fx, killerPlayer = null) {
     target.isSetupCityOccupant = false;
     pushLog(`🔥 ${target.emoji} <strong>${escapeHtml(target.name)}</strong> triggered <strong>Phoenix Rebirth</strong>! Revived at 10 HP in Outer Ring (VP reset to 0)!`, 'heal');
     fx.push({ kind: 'phoenix_rebirth', playerId: target.id });
-    if (wasInCity && killerPlayer && killerPlayer.alive && !killerPlayer.inCity) {
-      enterCity(killerPlayer, fx, false);
-    }
+    normalizeCitySlots();
     return { revived: true, killed: false, wasInCity };
   }
 
   // True KO (NO KO VP Bonus in v3!)
   target.alive = false;
+  target.eliminatedTurn = game.turnCounter || 1;
   target.inCity = false;
   target.citySlot = 0;
   target.isSetupCityOccupant = false;
-  enforceCityCapacity(fx);
-
-  if (wasInCity && killerPlayer && killerPlayer.alive && !killerPlayer.inCity) {
-    enterCity(killerPlayer, fx, false);
+  // Remove any queued Evo Drafts for a monster that just died
+  if (game.pendingEvoDrafts && game.pendingEvoDrafts.length) {
+    game.pendingEvoDrafts = game.pendingEvoDrafts.filter(d => d.playerId !== target.id);
   }
+  enforceCityCapacity(fx);
   return { revived: false, killed: true, wasInCity };
 }
 
@@ -679,6 +690,7 @@ function advanceTurn() {
     game.players.forEach(p => { p.playedThisRound = false; });
   }
   game.activeIdx = nextIdx;
+  game.turnCounter = (game.turnCounter || 1) + 1;
   beginPlayerTurn();
 }
 
@@ -869,7 +881,7 @@ function handlePlayerAction(senderPeerId, action, payload) {
       }, 2720);
     }
   }
-  else if (action === 'TOGGLE_LOCK' && game.phase === 2 && game.hasRolledOnce && !game.awaitingFateChoice) {
+  else if (action === 'TOGGLE_LOCK' && game.phase === 2 && game.hasRolledOnce && !game.awaitingFateChoice && game.rollsUsed < game.maxRolls) {
     const i = payload.idx;
     if (i >= 0 && i < 6) {
       game.dice[i].locked = !game.dice[i].locked;
@@ -1099,11 +1111,8 @@ function executeDiceResolution() {
       targets = cityOccs;
     }
 
-    // If outer attacker attacks while a City slot is open, enter immediately (+1 VP)!
+    // Official 2nd Ed order: resolve all hits FIRST, then Enter Tokyo step runs in finalizeDiceResolution()!
     const attackerWasOuter = !p.inCity;
-    if (attackerWasOuter && cityOccs.length < maxCitySlots()) {
-      autoEnteredCity = enterCity(p, fx, false);
-    }
 
     targets.forEach(t => {
       const ambushBonus = (attackerWasOuter && t.inCity && hasEvo(p, 'evo_ambush')) ? 1 : 0;
@@ -1163,6 +1172,7 @@ function processCombatQueue(fx = []) {
   if (!combat) return;
 
   while (combat.index < combat.hits.length) {
+    if (getLivingPlayers().length <= 1) break;
     const hit = combat.hits[combat.index];
     const att = game.players[hit.attackerId];
     const tgt = game.players[hit.targetId];
@@ -1248,11 +1258,9 @@ function applyCombatHit(hit, reactionChoice, fx) {
     combat.combatEvents.push({ targetId: tgt.id, targetName: tgt.name, targetEmoji: tgt.emoji, dmg: 0, remainingHp: tgt.hp, killed: false, escaped: true });
     fx.push({ kind: 'smoke_escape', playerId: tgt.id });
     pushLog(`💨 ${tgt.emoji} <strong>${escapeHtml(tgt.name)}</strong> used <strong>Emergency Escape</strong> — negated damage & fled Tokyo City!`, 'city');
+    normalizeCitySlots();
     triggerThornsReflection(att, tgt, fx);
-    // USER RULE #3: Attacker immediately enters the vacated City slot (+1 VP)!
-    if (att.alive && !att.inCity) {
-      enterCity(att, fx, false);
-    }
+    // Attacker enters vacated City slot in finalizeDiceResolution() AFTER all hits & Thorns resolve!
     return;
   }
 
@@ -1297,8 +1305,17 @@ function finalizeDiceResolution(fx) {
   const p = getActivePlayer();
   game.pendingCombat = null;
 
+  // Official King of Tokyo 2nd Edition "Enter Tokyo" step:
+  // After ALL dice effects, attacks, reactions, and Thorns resolve, if any City slot is empty
+  // and the active player is alive in the Outer Ring, they MUST enter Tokyo (+1 VP) — even with 0 Attacks!
+  if (p.alive && !p.inCity && getCityOccupants().length < maxCitySlots()) {
+    combat.autoEnteredCity = enterCity(p, fx, false);
+  }
+
   if (combat.combatEvents.length > 0) {
     game.arenaCaption = `⚔️ ${p.emoji} ${p.name} attacked ${combat.combatEvents.map(e => `${e.targetEmoji}${e.targetName}`).join(', ')}!`;
+  } else if (combat.autoEnteredCity) {
+    game.arenaCaption = `🏙️ ${p.emoji} ${p.name} entered an open Tokyo City slot (+1🏆)!`;
   } else if (combat.hpHealed > 0) {
     game.arenaCaption = `❤️ ${p.emoji} ${p.name} healed +${combat.hpHealed} HP`;
   } else if (combat.evoGain > 0) {
@@ -1435,6 +1452,7 @@ function executeCityDecision(flee) {
     def.isSetupCityOccupant = false;
     pushLog(`🏃 ${def.emoji} <strong>${escapeHtml(def.name)}</strong> fled Tokyo City!`, 'city');
     fx.push({ kind: 'shockwave', color: 0xff2a85 });
+    normalizeCitySlots();
     if (att.alive && !att.inCity) {
       enterCity(att, fx, false);
       game.arenaCaption = `🏃 ${def.emoji} fled! ${att.emoji} ${att.name} takes Tokyo City (+1🏆)!`;
@@ -1469,6 +1487,23 @@ function executeCityDecision(flee) {
 function checkWinConditions(fx) {
   if (game.winner) return true;
   const living = getLivingPlayers();
+  if (living.length === 0) {
+    // Mutual KO: all remaining finalists fell simultaneously -> Co-Champions (Draw / Tied #1)!
+    const maxElimTurn = Math.max(...game.players.map(p => p.eliminatedTurn || 0));
+    const finalists = game.players.filter(p => (p.eliminatedTurn || 0) === maxElimTurn);
+    game.isDraw = true;
+    game.coWinnerIds = finalists.map(p => p.id);
+    game.winner = {
+      id: -1,
+      emoji: finalists.map(p => p.emoji).join('🤝'),
+      name: finalists.map(p => p.name).join(' & ')
+    };
+    game.winReason = 'Mutual KO — Tied #1 Co-Champions!';
+    pushLog(`🤝👑 <strong>DRAW! CO-CHAMPIONS: ${finalists.map(p => `${p.emoji} ${escapeHtml(p.name)}`).join(' & ')}!</strong> (${game.winReason})`, 'vp');
+    game.arenaCaption = `🤝👑 DRAW! Co-Champions: ${finalists.map(p => `${p.emoji} ${p.name}`).join(' & ')}!`;
+    fx.push({ kind: 'win', winnerId: -1 });
+    return true;
+  }
   if (living.length === 1) {
     game.winner = living[0];
     game.winReason = 'Last Kaiju standing in Tokyo!';
@@ -1741,7 +1776,20 @@ function renderConsumableBagBar(p, myTurn) {
 function renderAllHUD() {
   if (!game) return;
   document.getElementById('hud-round').textContent = `Round ${game.round}`;
-  document.getElementById('arena-caption').innerHTML = game.arenaCaption;
+  document.getElementById('arena-caption').textContent = game.arenaCaption;
+
+  // Update Mobile Pill Indicators (living player count & unread Event Log dot)
+  const rCount = document.getElementById('mobile-roster-count');
+  if (rCount) rCount.textContent = getLivingPlayers().length;
+  const logEl = document.getElementById('hud-log');
+  const logDot = document.getElementById('mobile-log-dot');
+  const curLogSeq = game.logSeq || game.logs.length;
+  if (logEl && logEl.classList.contains('mobile-open')) {
+    lastSeenLogSeq = curLogSeq;
+    logDot?.classList.add('hidden');
+  } else if (logDot) {
+    logDot.classList.toggle('hidden', curLogSeq <= lastSeenLogSeq);
+  }
 
   document.querySelectorAll('#phase-stepper .phase-step').forEach(el => {
     const ph = Number(el.dataset.phase);
@@ -1859,14 +1907,28 @@ function renderInterruptModals() {
 function renderBottomDock() {
   const dock = document.getElementById('bottom-dock'), p = getActivePlayer(), myTurn = canMyDeviceControlActive();
 
+  const phaseKey = `${game.round}-${game.activeIdx}-${game.phase}`;
+  if (phaseKey !== lastDockPhaseKey) {
+    lastDockPhaseKey = phaseKey;
+    mobileDockCollapsed = false;
+  }
+  const canCollapseDock = !game.winner && (game.phase === 1 || game.phase === 3);
+  const isCollapsed = canCollapseDock && mobileDockCollapsed;
+  dock.classList.toggle('mobile-dock-collapsed', isCollapsed);
+
   if (game.winner) {
-    dock.innerHTML = `<div style="text-align:center; font-weight:700; color:var(--neon-gold);">👑 ${game.winner.emoji} ${escapeHtml(game.winner.name)} WINS! (${game.winReason})</div>`;
+    dock.innerHTML = game.isDraw
+      ? `<div style="text-align:center; font-weight:700; color:var(--neon-gold);">🤝👑 DRAW! Co-Champions: ${escapeHtml(game.winner.name)} (${game.winReason})</div>`
+      : `<div style="text-align:center; font-weight:700; color:var(--neon-gold);">👑 ${game.winner.emoji} ${escapeHtml(game.winner.name)} WINS! (${game.winReason})</div>`;
     return;
   }
 
   const waitNote = !myTurn
     ? `<span class="pill" style="border-color:var(--neon-gold); color:var(--neon-gold);">⏳ ${game.pendingReaction ? 'Defender Reacting...' : game.pendingEvoDrafts.length ? 'Choosing Evolution...' : game.isRollingWait ? 'Resolving...' : `Waiting for ${escapeHtml(p.name)}...`}</span>`
     : `<span class="pill">▶ Your Turn!</span>`;
+  const collapseBtn = canCollapseDock
+    ? `<button class="btn btn-ghost mobile-dock-collapse-btn" onclick="toggleMobileDockCollapse()" title="Minimize / Expand Panel">${isCollapsed ? '▴' : '▾'}</button>`
+    : '';
 
   if (game.phase === 1) {
     const rCost = getRefreshCost(p);
@@ -1874,7 +1936,7 @@ function renderBottomDock() {
     dock.innerHTML = `
       <div class="dock-header">
         <div class="dock-turn-who">${p.emoji} ${escapeHtml(p.name)} — 🛒 Shared Shop <span style="color:var(--neon-gold);">(🪙 ${p.coins})</span> <span style="font-size:0.74rem;color:var(--text-muted);">Deck: ${game.shopDeck.length} left</span></div>
-        ${waitNote}
+        <div style="display:flex; align-items:center; gap:5px;">${waitNote}${collapseBtn}</div>
       </div>
       ${renderConsumableBagBar(p, myTurn)}
       <div class="shop-grid">
@@ -1963,7 +2025,7 @@ function renderBottomDock() {
     dock.innerHTML = `
       <div class="dock-header">
         <div class="dock-turn-who">${p.emoji} ${escapeHtml(p.name)} — ⚡ Results</div>
-        ${waitNote}
+        <div style="display:flex; align-items:center; gap:5px;">${waitNote}${collapseBtn}</div>
       </div>
       <div class="resolve-grid">
         <div class="resolve-box"><div class="lbl">🏆 VP / 🧬 Evo</div><div class="val" style="color:var(--neon-gold);">+${res.vpGained} <span style="font-size:0.85rem;color:#e879f9;">+${res.evoGain}🧬</span></div></div>
@@ -1986,18 +2048,35 @@ function renderBottomDock() {
 function showVictoryModal() {
   if (!game || !game.winner) return;
   const w = game.winner;
+  const isDraw = Boolean(game.isDraw);
+  const coIds = game.coWinnerIds || [];
+  const iconEl = document.getElementById('victory-icon');
+  const titleEl = document.getElementById('victory-title');
+  if (iconEl) iconEl.textContent = isDraw ? '🤝👑' : '👑🏆';
+  if (titleEl) titleEl.textContent = isDraw ? 'DRAW! CO-CHAMPIONS!' : 'VICTORY! KING OF TOKYO!';
+
   document.getElementById('victory-winner-box').innerHTML = `
-    <div style="font-size:2.8rem;">${w.emoji}</div>
-    <div style="font-size:1.35rem; font-weight:800;">${escapeHtml(w.name)}</div>
+    <div style="font-size:2.6rem;">${w.emoji}</div>
+    <div style="font-size:1.3rem; font-weight:800;">${escapeHtml(w.name)}</div>
     <div style="color:var(--neon-cyan); font-size:0.9rem;">${game.winReason}</div>
   `;
-  const sorted = [...game.players].sort((a, b) => (a.id === w.id ? -1 : b.id === w.id ? 1 : b.vp - a.vp));
-  document.getElementById('victory-scoreboard').innerHTML = sorted.map((p, idx) => `
-    <div style="display:flex; justify-content:space-between; padding:5px 2px; border-bottom:1px solid rgba(255,255,255,0.08); font-size:0.86rem;">
-      <span>#${idx + 1} ${p.emoji} ${escapeHtml(p.name)} ${p.id === w.id ? '👑' : (!p.alive ? '💀' : '')}</span>
-      <span>🏆${p.vp} | ❤️${p.hp} | 🧬${p.evoGauge}/10 | 🪙${p.coins}</span>
-    </div>
-  `).join('');
+  const sorted = [...game.players].sort((a, b) => {
+    const aWin = isDraw ? coIds.includes(a.id) : a.id === w.id;
+    const bWin = isDraw ? coIds.includes(b.id) : b.id === w.id;
+    if (aWin !== bWin) return aWin ? -1 : 1;
+    if ((b.eliminatedTurn || 0) !== (a.eliminatedTurn || 0)) return (b.eliminatedTurn || 0) - (a.eliminatedTurn || 0);
+    return b.vp - a.vp;
+  });
+  document.getElementById('victory-scoreboard').innerHTML = sorted.map((p, idx) => {
+    const isChamp = isDraw ? coIds.includes(p.id) : p.id === w.id;
+    const rankLbl = isDraw && isChamp ? '#1 (Tie)' : `#${idx + 1}`;
+    return `
+      <div style="display:flex; justify-content:space-between; padding:5px 2px; border-bottom:1px solid rgba(255,255,255,0.08); font-size:0.86rem;">
+        <span>${rankLbl} ${p.emoji} ${escapeHtml(p.name)} ${isChamp ? '👑' : (!p.alive ? '💀' : '')}</span>
+        <span>🏆${p.vp} | ❤️${p.hp} | 🧬${p.evoGauge}/10 | 🪙${p.coins}</span>
+      </div>
+    `;
+  }).join('');
   document.getElementById('victory-modal').classList.remove('hidden');
 }
 
@@ -2014,7 +2093,56 @@ window.toggleCameraMode = () => {
   setCameraMode(next);
   document.getElementById('cam-toggle-btn').textContent = next === 'overview' ? '🌆 Overview' : '🔍 Focus Active';
 };
-window.toggleMobileLog = () => document.getElementById('hud-log').classList.toggle('mobile-open');
+window.closeMobileDrawers = () => {
+  ['hud-roster-panel', 'hud-log', 'hud-tools-menu'].forEach(id => {
+    document.getElementById(id)?.classList.remove('mobile-open');
+  });
+  ['mobile-roster-btn', 'mobile-log-btn', 'mobile-tools-btn'].forEach(id => {
+    document.getElementById(id)?.classList.remove('active');
+  });
+};
+
+window.toggleMobileRoster = () => {
+  const panel = document.getElementById('hud-roster-panel');
+  const willOpen = !panel?.classList.contains('mobile-open');
+  window.closeMobileDrawers();
+  if (willOpen && panel) {
+    panel.classList.add('mobile-open');
+    document.getElementById('mobile-roster-btn')?.classList.add('active');
+  }
+};
+
+window.toggleMobileLog = () => {
+  const panel = document.getElementById('hud-log');
+  const willOpen = !panel?.classList.contains('mobile-open');
+  window.closeMobileDrawers();
+  if (willOpen && panel) {
+    panel.classList.add('mobile-open');
+    document.getElementById('mobile-log-btn')?.classList.add('active');
+    if (game) lastSeenLogSeq = game.logSeq || game.logs.length;
+    document.getElementById('mobile-log-dot')?.classList.add('hidden');
+  }
+};
+
+window.toggleMobileTools = () => {
+  const menu = document.getElementById('hud-tools-menu');
+  const willOpen = !menu?.classList.contains('mobile-open');
+  window.closeMobileDrawers();
+  if (willOpen && menu) {
+    menu.classList.add('mobile-open');
+    document.getElementById('mobile-tools-btn')?.classList.add('active');
+  }
+};
+
+window.toggleMobileDockCollapse = () => {
+  if (!game || (game.phase !== 1 && game.phase !== 3)) return;
+  mobileDockCollapsed = !mobileDockCollapsed;
+  renderBottomDock();
+};
+
+document.getElementById('stage-25d')?.addEventListener('pointerdown', () => {
+  window.closeMobileDrawers();
+});
 
 function updateBgmBtnUI() {
   const btn = document.getElementById('bgm-btn');
@@ -2049,6 +2177,10 @@ window.resetToSetup = () => {
   if (botTimer) { clearTimeout(botTimer); botTimer = null; }
   if (finalRollTimer) { clearTimeout(finalRollTimer); finalRollTimer = null; }
   if (cityControlAutoTimer) { clearTimeout(cityControlAutoTimer); cityControlAutoTimer = null; }
+  window.closeMobileDrawers();
+  mobileDockCollapsed = false;
+  lastSeenLogSeq = 0;
+  lastDockPhaseKey = '';
   window.leaveOnlineLobby(true);
   ['victory-modal', 'city-modal', 'evo-modal', 'reaction-modal', 'fate-modal', 'use-item-modal', 'game-screen'].forEach(id => {
     document.getElementById(id)?.classList.add('hidden');
@@ -2090,7 +2222,7 @@ if (new URLSearchParams(window.location.search).get('preview') === 'fx') {
     dock.innerHTML = `
       <div class="dock-header">
         <div class="dock-turn-who">⚡ v3 Evo, Apex Forms &amp; Item FX Showcase (Dual City Active)</div>
-        <button class="btn btn-gold" style="padding:5px 12px; font-size:0.8rem;" onclick="window.location.href='/'">🎮 Back to Game</button>
+        <button class="btn btn-gold" style="padding:5px 12px; font-size:0.8rem;" onclick="window.location.href='./'">🎮 Back to Game</button>
       </div>
       <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:center;">
         <button class="btn btn-gold" onclick="window._previewApexAll()">👑 All 6 Apex Lv.10</button>
